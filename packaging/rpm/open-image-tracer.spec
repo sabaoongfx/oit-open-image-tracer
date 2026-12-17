@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 Name:           open-image-tracer
-Version:        0.1.3
+Version:        0.1.4
 Release:        1%{?dist}
 Summary:        Convert images into SVG vectors
 License:        GPL-3.0-or-later
@@ -43,6 +43,8 @@ side-by-side preview.
 %exclude %{_datadir}/licenses/open-image-tracer/LICENSE
 
 %changelog
+* Fri Dec 18 2026 Sabaoon <sabaoongfx@gmail.com> - 0.1.4-1
+- Keep square corners sharp; faster line drawing; clearer install hints per platform
 * Wed Nov 11 2026 Sabaoon <sabaoongfx@gmail.com> - 0.1.3-1
 - Drop-zone first screen; tracing progress card; no console windows on Windows
 * Thu Nov 05 2026 Sabaoon <sabaoongfx@gmail.com> - 0.1.2-1

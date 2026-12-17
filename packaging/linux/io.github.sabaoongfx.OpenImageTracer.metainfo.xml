@@ -34,6 +34,13 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="0.1.4" date="2026-12-18">
+      <description>
+        <p>Square corners stay sharp after tracing (new option, on for logos), line
+        drawing is several times faster, and missing helpers show install hints that
+        fit your system.</p>
+      </description>
+    </release>
     <release version="0.1.3" date="2026-11-11">
       <description>
         <p>A drop-zone first screen, a tracing progress card, and no console windows
