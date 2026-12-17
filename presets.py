@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Modes and presets: what the app offers, independent of the GUI toolkit.
+"""App identity, modes and presets: what the app offers, independent of the
+GUI toolkit.
 
 Used by the GUI (image_tracer.py) and by tools/make_thumbs.py. Every key in a
 preset's ``options`` and every name in a mode's ``settings`` is a
@@ -8,6 +9,9 @@ preset's ``options`` and every name in a mode's ``settings`` is a
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+# Names the icon files, the .desktop file, the metainfo and the Flatpak.
+APP_ID = "io.github.sabaoongfx.OpenImageTracer"
 
 
 @dataclass(frozen=True)
@@ -63,9 +67,9 @@ REQUIRES = {"merge_below": "cleanup", "ocr_min_conf": "ocr", "font_family": "ocr
 
 _LOGO = dict(mode="multi_colors", scans=8, upscale=0, cleanup=True, merge_below=1.0,
              merge_de=8.0, edge_smooth=1.0, denoise=0.0, speckles=2, noise_speckles=6,
-             smooth_corners=1.0, ocr=False, stack=True)
+             smooth_corners=1.0, square_corners=True, ocr=False, stack=True)
 _SCREENSHOT = {**_LOGO, "scans": 64, "upscale": 4, "cleanup": False, "merge_de": 6.0,
-               "edge_smooth": 0.0, "denoise": 1.5, "speckles": 1}
+               "edge_smooth": 0.0, "denoise": 1.5, "speckles": 1, "square_corners": False}
 
 PRESETS: tuple[PresetSpec, ...] = (
     PresetSpec("logo", "Logo / illustration", _LOGO, "logo"),

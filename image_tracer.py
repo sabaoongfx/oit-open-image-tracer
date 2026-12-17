@@ -7,7 +7,6 @@ import contextlib
 import json
 import logging
 import math
-import re
 import os
 import sys
 import threading
@@ -32,11 +31,10 @@ import trace_engine as te  # noqa: E402
 
 log = logging.getLogger("image_tracer")
 
-APP_ID = "io.github.sabaoongfx.OpenImageTracer"  # icon, .desktop and Flatpak id
 # Source folder, or the unpacked bundle of a frozen (PyInstaller) build.
 HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 THUMB_DIR = os.path.join(HERE, "assets", "thumbs")
-ICON_DIR = os.path.join(HERE, "assets", "icons")  # hicolor theme with APP_ID icons
+ICON_DIR = os.path.join(HERE, "assets", "icons")  # hicolor theme with P.APP_ID icons
 # Per-OS config folder (~/.config on Linux, %APPDATA% on Windows, ~/Library/... on macOS).
 CONFIG = os.path.join(GLib.get_user_config_dir(), "image-tracer", "config.json")
 IMAGE_PATTERNS = ["*.png", "*.jpg", "*.jpeg", "*.bmp", "*.gif", "*.tif", "*.tiff", "*.webp"]
@@ -228,7 +226,7 @@ class TraceWorker:
 
     def __init__(self, on_done, on_progress=None):
         self._on_done = on_done  # (generation, result, error) on the GTK main loop
-        self._on_progress = on_progress  # (generation, fraction, label) on the main loop
+        self._on_progress = on_progress  # (generation, fraction, label, layer) on the main loop
         self._cond = threading.Condition()
         self._pending = None
         self.generation = 0
@@ -267,7 +265,8 @@ class TraceWorker:
     def _progress_cb(self, gen):
         if self._on_progress is None:
             return None
-        return lambda fraction, label: GLib.idle_add(self._on_progress, gen, fraction, label)
+        return lambda fraction, label, layer: GLib.idle_add(self._on_progress, gen, fraction,
+                                                            label, layer)
 
 
 # --------------------------------------------------------------------------
@@ -302,14 +301,7 @@ class Canvas(Gtk.DrawingArea):
         cr.set_source_rgb(0.85, 0.85, 0.85)
         cr.paint()
         if not self.surface:
-            cr.set_source_rgb(0.4, 0.4, 0.4)
-            cr.select_font_face("Sans")
-            cr.set_font_size(16)
-            msg = "Open an image or drop one here"
-            ext = cr.text_extents(msg)
-            cr.move_to((width - ext.width) / 2, height / 2)
-            cr.show_text(msg)
-            return
+            return  # not shown: the drop zone covers the previews until an image is loaded
         iw, ih = self.surface.get_width(), self.surface.get_height()
         scale = max(min((width - 2 * self.PAD) / iw, (height - 2 * self.PAD) / ih), 0.01)
         cr.translate((width - iw * scale) / 2, (height - ih * scale) / 2)
@@ -525,14 +517,11 @@ class GlowBar(Gtk.DrawingArea):
 CARD_DELAY_MS = 400  # a retrace shows the tracing card only if it runs longer
 
 
-def _stage_lines(label: str, mode: str) -> tuple[str, str]:
-    """Card text for an engine progress label: (stage, detail line)."""
-    m = re.fullmatch(r"Tracing layers (\d+)/(\d+)", label)
-    if m:
-        what = "color" if mode in ("multi_colors", "quant") else "layer"
-        return "Tracing shapes…", f"{what.capitalize()} {m[1]} of {m[2]}"
-    if label == "Starting":
-        return "Starting…", ""
+def _stage_lines(label: str, layer: tuple[int, int] | None, mode: str) -> tuple[str, str]:
+    """Card text for an engine progress report: (stage, detail line)."""
+    if layer is not None:
+        what = "Color" if mode in ("multi_colors", "quant") else "Layer"
+        return "Tracing shapes…", f"{what} {layer[0]} of {layer[1]}"
     return f"{label}…", ""
 
 
@@ -563,7 +552,7 @@ class TracerWindow(Gtk.ApplicationWindow):
                          default_width=1100, default_height=720)
         self.image = None
         self.image_path = None
-        self.result: te.TraceResult | None = None
+        self._trace_mode = P.MODES[0].id  # mode of the running trace (card text)
         self.config = load_config()
         self.settings: dict[str, Setting] = {}
         self.mode_idx = 0
@@ -586,6 +575,16 @@ class TracerWindow(Gtk.ApplicationWindow):
         self.adv_box.set_visible(advanced)
         self.adv_btn.connect("toggled", self._on_level_toggled)
         self.apply_preset(0)
+        ok, why = te.potrace_status()
+        if not ok:
+            self.status.set_label("Tracing is unavailable: libpotrace is missing")
+            GLib.idle_add(lambda: Gtk.AlertDialog(
+                message="Tracing needs the potrace library", detail=why).show(self) or False)
+
+    @property
+    def result(self) -> te.TraceResult | None:
+        """The current trace (shown in the Vector preview)."""
+        return self.canvas.result
 
     # ---- construction ----
     def _build_toolbar(self) -> Gtk.Box:
@@ -780,16 +779,16 @@ class TracerWindow(Gtk.ApplicationWindow):
         box.append(_separator())
         box.append(_heading("Quality"))
         add(ChoiceSetting("upscale", "Upscale before tracing",
-                          [("Auto", 0), ("1× (none)", 1), ("2×", 2), ("3×", 3), ("4×", 4)], ch))
+                          [("Auto", 0), ("1× (none)", 1)]
+                          + [(f"{n}×", n) for n in range(2, te.MAX_SCALE + 1)], ch))
         ai = te.ai_upscalers()
         add(ChoiceSetting("upscaler", "Upscaler",
                           [("Lanczos (fast)", "lanczos")] + [(f"{n} (AI, GPU)", n) for n in ai],
                           ch))
-        if not ai:
-            box.append(Gtk.Label(
-                label="For AI upscaling install one of: waifu2x-ncnn-vulkan (pacman), "
-                      "realesrgan-ncnn-vulkan or realcugan-ncnn-vulkan (AUR), then restart.",
-                xalign=0, wrap=True, css_classes=["dim-label"], selectable=True))
+        hint = te.install_hint("ai")
+        if not ai and hint:
+            box.append(Gtk.Label(label=f"For AI upscaling {hint}.", xalign=0, wrap=True,
+                                 css_classes=["dim-label"], selectable=True))
         add(CheckSetting("keep_transparency", "Keep transparency", d.keep_transparency, ch))
         add(SliderSetting("edge_smooth", "Edge smoothing", 0.0, 3.0, 0.05, d.edge_smooth, ch))
         add(SliderSetting("denoise", "Denoise (JPEG noise)", 0.0, 3.0, 0.1, d.denoise, ch,
@@ -814,6 +813,7 @@ class TracerWindow(Gtk.ApplicationWindow):
                           d.noise_speckles, ch, digits=0))
         add(SliderSetting("smooth_corners", "Smooth corners", 0.0, 1.34, 0.01,
                           d.smooth_corners, ch))
+        add(CheckSetting("square_corners", "Keep square corners sharp", d.square_corners, ch))
         add(CheckSetting("optimize_enabled", "Optimize paths", d.optimize_enabled, ch))
         add(SliderSetting("optimize", "Optimize tolerance", 0.0, 5.0, 0.05, d.optimize, ch))
 
@@ -941,13 +941,13 @@ class TracerWindow(Gtk.ApplicationWindow):
         self.trace_card.set_visible(False)
         self.card_spinner.stop()
 
-    def _show_progress(self, fraction, label):
+    def _show_progress(self, fraction, label, layer=None):
         pct = round(fraction * 100)
         r, g, b = progress_color(fraction)
         self.progress_bar.set_fraction(fraction)
         self.progress_pct.set_markup(
             f'<b><span foreground="#{r:02x}{g:02x}{b:02x}">{pct}%</span></b> Completed')
-        stage, detail = _stage_lines(label, self._trace_mode)
+        stage, detail = _stage_lines(label, layer, self._trace_mode)
         self.card_stage.set_label(stage)
         self.card_detail.set_label(detail)
         self.card_detail.set_visible(bool(detail))
@@ -960,9 +960,9 @@ class TracerWindow(Gtk.ApplicationWindow):
         self.status.set_label("Tracing cancelled — change a setting or press Update preview"
                               if self.live.get_active() else "Tracing cancelled")
 
-    def _trace_progress(self, gen, fraction, label):
+    def _trace_progress(self, gen, fraction, label, layer):
         if gen == self.worker.generation and self.busy:
-            self._show_progress(fraction, label)
+            self._show_progress(fraction, label, layer)
         return False
 
     def _trace_done(self, gen, res, err):
@@ -973,7 +973,6 @@ class TracerWindow(Gtk.ApplicationWindow):
         if err is not None:
             self.status.set_label(f"Error: {err}")
             return False
-        self.result = res
         self.canvas.result = res
         self.canvas.queue_draw()
         has = res.path_count > 0 or bool(res.texts)
@@ -995,7 +994,6 @@ class TracerWindow(Gtk.ApplicationWindow):
             return
         self.image, self.image_path = img, path
         self.view_stack.set_visible_child_name("previews")
-        self.result = None
         self.canvas.result = None
         self.canvas.set_original(img)
         self.orig_canvas.set_original(img)
@@ -1094,7 +1092,7 @@ class SelfTest:
         ocr_ok, ocr_msg = te.ocr_status()
         lines = [f"platform: {platform.platform()}", f"python: {sys.version.split()[0]}",
                  f"gtk: {Gtk.get_major_version()}.{Gtk.get_minor_version()}.{Gtk.get_micro_version()}",
-                 f"potrace: {te._lib}", f"ocr: {ocr_ok} ({ocr_msg})",
+                 f"potrace: {te.potrace_status()[1]}", f"ocr: {ocr_ok} ({ocr_msg})",
                  f"status: {win.status.get_label()}"]
         if res is not None:
             lines += [f"paths: {res.path_count}", f"texts: {[t.text for t in res.texts]}",
@@ -1124,7 +1122,7 @@ class TracerApp(Gtk.Application):
         flags = Gio.ApplicationFlags.HANDLES_OPEN
         if self_test_dir:
             flags |= Gio.ApplicationFlags.NON_UNIQUE
-        super().__init__(application_id=APP_ID, flags=flags)
+        super().__init__(application_id=P.APP_ID, flags=flags)
         self.self_test = SelfTest(self, self_test_dir) if self_test_dir else None
 
     def do_startup(self):
@@ -1136,7 +1134,7 @@ class TracerApp(Gtk.Application):
                                                   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         # App icon: works from the project folder too, before tools/install_desktop.py.
         Gtk.IconTheme.get_for_display(display).add_search_path(ICON_DIR)
-        Gtk.Window.set_default_icon_name(APP_ID)
+        Gtk.Window.set_default_icon_name(P.APP_ID)
 
     def _window(self) -> TracerWindow:
         win = self.props.active_window or TracerWindow(self)

@@ -30,9 +30,10 @@ it would need a new key).
 python3 image_tracer.py [image]                  # run from source
 python3 image_tracer.py --self-test OUTDIR       # open window, trace sample with OCR, save
                                                  #   report + SVG + window picture (exit 1 = fail)
-python3 -m unittest discover -s tests -v         # 20 tests (OCR/GUI skip if unavailable)
+python3 -m unittest discover -s tests -v         # 24 tests (OCR/GUI skip if unavailable)
 UPDATE_GOLDEN=1 python3 -m unittest discover -s tests   # only after an intended output change
 python3 tools/make_thumbs.py                     # mode/preset thumbnails, after editing presets.py
+                                                 #   (--samples also redraws assets/samples = golden inputs)
 python3 tools/make_app_icon.py                   # icon set from assets/icon-source.* (now .jpg)
 python3 tools/install_desktop.py [--uninstall]   # native user launcher + icon (not installed now)
 python3 tools/gradient_trace.py in.png out.svg   # gradient vectorizer for logos/icons
@@ -49,15 +50,23 @@ gh workflow run release.yml --ref main           # CI: build + self-test all for
   Cross-platform: `_load_potrace()` (Linux/Windows/macOS names, bundle dir),
   `_tool()` finds tesseract/fc-match in a PyInstaller bundle first,
   `_tesseract_env()` points a bundled tesseract at bundled `tessdata/`.
-- `presets.py` — modes (`ModeSpec.settings`, `MODE_DEPENDENT`, `REQUIRES`) and
-  presets (`PresetSpec`; option keys are `TraceOptions` field names). GTK-free.
+- `presets.py` — `APP_ID`, modes (`ModeSpec.settings`, `MODE_DEPENDENT`, `REQUIRES`)
+  and presets (`PresetSpec`; option keys are `TraceOptions` field names).
+  GTK-free, so tools import `APP_ID` from here.
 - `image_tracer.py` — GUI. Each setting is a `Setting` subclass bound to one
   `TraceOptions` field (`self.settings[name]`); `options()`/`apply_preset()` go
   through that dict. Programmatic changes inside `with self.quiet():`. One
   `TraceWorker` thread; new requests cancel the running one. `HERE` is the
   source dir or `sys._MEIPASS`; config via `GLib.get_user_config_dir()`.
   `SelfTest` implements `--self-test`.
-- `centerline.py` — Line drawing mode (returns `trace_engine.Contour`).
+- `centerline.py` — Line drawing mode; returns plain (start, segs, closed)
+  tuples (no engine import, no cycle).
+- Engine helpers used by tools/ are public (`trace_mask`, `hole_checker`,
+  `dilate1`, `srgb_to_lab`, `luminance`, `bilateral`, `absorb_minor`, `sobel`,
+  `hex_color`); `_`-names are internal. `install_hint(potrace|tesseract|ai)`
+  gives per-platform install text; libpotrace loads lazily (`potrace_status()`).
+- `square_corners` (`_square_corners`, `SQ_*` constants): sharpens corners
+  rounded by upscaling; off in the Screenshot preset and in gradient_trace.
 - `APP_ID = "io.github.sabaoongfx.OpenImageTracer"` names the icon files, the
   .desktop file, metainfo and the Flatpak.
 

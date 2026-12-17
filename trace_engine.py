@@ -29,6 +29,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from dataclasses import dataclass, field
@@ -37,6 +38,8 @@ from xml.sax.saxutils import escape
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+from centerline import trace_centerline
 
 log = logging.getLogger("image_tracer")
 
@@ -71,6 +74,23 @@ OCR_MIN_LUMA_RANGE = 15.0   # luminance range needed to estimate coverage
 OCR_INK_COVERAGE = 0.35     # coverage counted as ink when measuring text extent
 UNIT_GAP_EM = 0.22          # empty run (in text heights) that counts as a word space
 
+# Square corners (_square_corners): upscaling and region smoothing round a sharp
+# corner by about one original pixel; potrace then draws a small bevel. Where two
+# straight edges meet at a clear angle with only a short, shallow piece between
+# them, the edges are extended to their intersection. All values in original px.
+SQ_STEP = 0.25              # outline sample spacing
+SQ_DENSE_STEP = 0.2         # curves are first sampled this finely ...
+SQ_DENSE_MAX = 2000         #   ... with at most this many samples per curve
+SQ_HALF_WINDOW = 1.5        # a sample is "straight" if +- this much outline is a line
+SQ_STRAIGHT_TOL = 0.12      #   ... within this distance
+SQ_RUN_MIN = 3.0            # both edges must be straight for at least this long
+SQ_FIT_LEN = 4.0            # edge direction is fitted on this much next to the corner
+SQ_FIT_TOL = 0.06           #   ... and must stay this close to that line (curves don't)
+SQ_CUT_MIN = 0.2            # corner already this close to sharp: leave it
+SQ_CUT_MAX = 1.6            # deeper cuts are real design (rounded corners, chamfers)
+SQ_TURN_MIN = 30.0          # degrees; gentler turns are curves, not corners
+SQ_TURN_MAX = 150.0         # sharper turns (spikes) are left alone
+
 # Typical font metrics as a fraction of the em size.
 CAP_HEIGHT, X_HEIGHT, DESCENDER = 0.73, 0.53, 0.22
 _ASC = set("bdfhklt()[]{}/\\|!?%#@&$'\"")
@@ -88,8 +108,6 @@ class Cancelled(Exception):
 # --------------------------------------------------------------------------
 # libpotrace bindings
 # --------------------------------------------------------------------------
-import sys  # noqa: E402
-
 # Folder of a frozen (PyInstaller) build, where bundled libraries/tools live.
 BUNDLE_DIR = getattr(sys, "_MEIPASS", None)
 
@@ -114,7 +132,100 @@ def _load_potrace():
     raise OSError("libpotrace not found:\n  " + "\n  ".join(errors))
 
 
-_lib = _load_potrace()
+_LIB = None
+_LIB_LOCK = threading.Lock()
+
+
+def _potrace():
+    """libpotrace, loaded on first use (raises OSError with an install hint)."""
+    global _LIB
+    with _LIB_LOCK:
+        if _LIB is None:
+            try:
+                lib = _load_potrace()
+            except OSError as e:
+                raise OSError(f"{e}\n{install_hint('potrace')}") from None
+            lib.potrace_param_default.restype = ctypes.POINTER(_Param)
+            lib.potrace_param_free.argtypes = [ctypes.POINTER(_Param)]
+            lib.potrace_trace.restype = ctypes.POINTER(_State)
+            lib.potrace_trace.argtypes = [ctypes.POINTER(_Param), ctypes.POINTER(_Bitmap)]
+            lib.potrace_state_free.argtypes = [ctypes.POINTER(_State)]
+            _LIB = lib
+        return _LIB
+
+
+def potrace_status() -> tuple[bool, str]:
+    """(usable, library name or the reason it is missing)."""
+    try:
+        return True, _potrace()._name
+    except OSError as e:
+        return False, str(e)
+
+
+# --------------------------------------------------------------------------
+# Install hints (shown when an optional or required helper is missing)
+# --------------------------------------------------------------------------
+def _platform() -> str:
+    """flatpak | bundle | windows | macos | arch | debian | fedora | linux"""
+    if os.path.exists("/.flatpak-info"):
+        return "flatpak"
+    if BUNDLE_DIR:
+        return "bundle"
+    if sys.platform == "win32":
+        return "windows"
+    if sys.platform == "darwin":
+        return "macos"
+    try:
+        with open("/etc/os-release", encoding="utf-8") as fh:
+            info = dict(line.rstrip("\n").split("=", 1) for line in fh if "=" in line)
+    except OSError:
+        return "linux"
+    ids = f"{info.get('ID', '')} {info.get('ID_LIKE', '')}".replace('"', "").split()
+    for family, names in (("arch", ("arch", "manjaro", "endeavouros")),
+                          ("debian", ("debian", "ubuntu")),
+                          ("fedora", ("fedora", "rhel", "centos"))):
+        if any(n in ids for n in names):
+            return family
+    return "linux"
+
+
+_REINSTALL = "this build should include it; please reinstall the app"
+_HINTS = {
+    "potrace": {
+        "arch": "sudo pacman -S potrace", "debian": "sudo apt install libpotrace0",
+        "fedora": "sudo dnf install potrace", "macos": "brew install potrace",
+        "windows": "install potrace (MSYS2: pacman -S mingw-w64-ucrt-x86_64-potrace)",
+        "linux": "install the potrace library with your package manager",
+    },
+    "tesseract": {
+        "arch": "sudo pacman -S tesseract tesseract-data-eng",
+        "debian": "sudo apt install tesseract-ocr tesseract-ocr-eng",
+        "fedora": "sudo dnf install tesseract tesseract-langpack-eng",
+        "macos": "brew install tesseract",
+        "windows": "install Tesseract OCR with English data and add it to PATH",
+        "linux": "install tesseract and its English data with your package manager",
+    },
+    "ai": {
+        "arch": "install one of: waifu2x-ncnn-vulkan (pacman), realesrgan-ncnn-vulkan or "
+                "realcugan-ncnn-vulkan (AUR), then restart",
+        "flatpak": "",  # host tools are not reachable from the sandbox
+        "bundle": "",
+    },
+}
+_AI_DEFAULT = ("put one of waifu2x-ncnn-vulkan, realesrgan-ncnn-vulkan or "
+               "realcugan-ncnn-vulkan on PATH, then restart")
+
+
+def install_hint(component: str) -> str:
+    """How to install ``component`` (potrace | tesseract | ai) on this system;
+    empty when the user cannot add it (e.g. AI upscalers in the Flatpak)."""
+    where = _platform()
+    hints = _HINTS[component]
+    if where in hints:
+        return hints[where]
+    if component == "ai":
+        return _AI_DEFAULT
+    return _REINSTALL if where in ("flatpak", "bundle") else hints["linux"]
 
 
 def _tool(name: str) -> str | None:
@@ -142,7 +253,6 @@ def _tesseract_env() -> dict | None:
         return {**os.environ, "TESSDATA_PREFIX": os.path.join(BUNDLE_DIR, "tessdata")}
     return None
 
-POTRACE_CURVETO = 1
 POTRACE_CORNER = 2
 POTRACE_SIGN_HOLE = ord("-")
 potrace_word = ctypes.c_ulong
@@ -187,13 +297,6 @@ _Path._fields_ = [("area", ctypes.c_int), ("sign", ctypes.c_int), ("curve", _Cur
 class _State(ctypes.Structure):
     _fields_ = [("status", ctypes.c_int), ("plist", ctypes.POINTER(_Path)),
                 ("priv", ctypes.c_void_p)]
-
-
-_lib.potrace_param_default.restype = ctypes.POINTER(_Param)
-_lib.potrace_param_free.argtypes = [ctypes.POINTER(_Param)]
-_lib.potrace_trace.restype = ctypes.POINTER(_State)
-_lib.potrace_trace.argtypes = [ctypes.POINTER(_Param), ctypes.POINTER(_Bitmap)]
-_lib.potrace_state_free.argtypes = [ctypes.POINTER(_State)]
 
 
 # --------------------------------------------------------------------------
@@ -297,7 +400,7 @@ def _font_for(family: str):
         if not fc:
             raise FileNotFoundError("fc-match")
         path = _run([fc, "-f", "%{file}", first], capture_output=True,
-                              text=True, timeout=10).stdout.strip()
+                    text=True, timeout=10).stdout.strip()
         if path:
             font = ImageFont.truetype(path, 100)
     except (OSError, subprocess.SubprocessError) as e:
@@ -312,7 +415,7 @@ def _measure(family: str, size: float, text: str) -> float | None:
     return font.getlength(text) * size / 100.0 if font else None
 
 
-def _hex(color) -> str:
+def hex_color(color) -> str:
     r, g, b = color
     return f"#{r:02x}{g:02x}{b:02x}"
 
@@ -345,11 +448,11 @@ class TraceResult:
             if not layer.contours:
                 continue
             if layer.stroke_width > 0:
-                out.append(f'  <path fill="none" stroke="{_hex(layer.color)}" '
+                out.append(f'  <path fill="none" stroke="{hex_color(layer.color)}" '
                            f'stroke-width="{layer.stroke_width:.2f}" stroke-linecap="round" '
                            f'stroke-linejoin="round" d="{layer.svg_d()}"/>\n')
             else:
-                out.append(f'  <path fill="{_hex(layer.color)}" d="{layer.svg_d()}"/>\n')
+                out.append(f'  <path fill="{hex_color(layer.color)}" d="{layer.svg_d()}"/>\n')
         if self.texts:
             out.append(f'  <g font-family="{escape(self.font_family)}">\n')
             for t in self.texts:
@@ -362,7 +465,7 @@ class TraceResult:
                 out.append(
                     f'    <text x="{t.x:.2f}" y="{t.y:.2f}" font-size="{t.size:.2f}"{ls} '
                     f'textLength="{t.width:.2f}" lengthAdjust="spacingAndGlyphs" '
-                    f'fill="{_hex(t.color)}" xml:space="preserve">{escape(t.text)}</text>\n')
+                    f'fill="{hex_color(t.color)}" xml:space="preserve">{escape(t.text)}</text>\n')
             out.append("  </g>\n")
         out.append("</svg>\n")
         return "".join(out)
@@ -381,6 +484,7 @@ class TraceOptions:
     # potrace options
     speckles: int = 2  # turdsize, in original-image pixels
     smooth_corners: float = 1.0  # alphamax
+    square_corners: bool = True  # restore sharp corners rounded by upscaling (_square_corners)
     optimize: float = 0.2  # opttolerance
     optimize_enabled: bool = True
     # quality options
@@ -460,19 +564,21 @@ def _ai_upscale(rgb: np.ndarray, scale: int, name: str) -> tuple[np.ndarray | No
     if cached is not None:
         return cached, None
     native = min((n for n in backend.scales if n >= scale), default=max(backend.scales))
-    tmp = tempfile.mkdtemp(prefix="imgtrace-ai-")
     try:
-        src, dst = os.path.join(tmp, "in.png"), os.path.join(tmp, "out.png")
-        Image.fromarray(rgb).save(src)
-        cmd = [backend.binary] + backend.args(src, dst, native)
-        model_dir = next((d for d in backend.model_dirs if os.path.isdir(d)), None)
-        if model_dir:
-            cmd += ["-m", model_dir]
-        proc = _run(cmd, capture_output=True, text=True, timeout=600)
-        if not os.path.exists(dst):
-            err = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["no output"]
-            raise RuntimeError(err[0])
-        out = Image.open(dst).convert("RGB")
+        # ignore_cleanup_errors: Windows cannot delete a file something still holds.
+        with tempfile.TemporaryDirectory(prefix="imgtrace-ai-", ignore_cleanup_errors=True) as tmp:
+            src, dst = os.path.join(tmp, "in.png"), os.path.join(tmp, "out.png")
+            Image.fromarray(rgb).save(src)
+            cmd = [backend.binary] + backend.args(src, dst, native)
+            model_dir = next((d for d in backend.model_dirs if os.path.isdir(d)), None)
+            if model_dir:
+                cmd += ["-m", model_dir]
+            proc = _run(cmd, capture_output=True, text=True, timeout=600)
+            if not os.path.exists(dst):
+                err = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["no output"]
+                raise RuntimeError(err[0])
+            with Image.open(dst) as im:  # closed before the folder is removed
+                out = im.convert("RGB")
         h, w = rgb.shape[:2]
         if out.size != (w * scale, h * scale):
             out = out.resize((w * scale, h * scale), Image.Resampling.LANCZOS)
@@ -480,8 +586,6 @@ def _ai_upscale(rgb: np.ndarray, scale: int, name: str) -> tuple[np.ndarray | No
     except (OSError, RuntimeError, subprocess.SubprocessError) as e:
         log.warning("AI upscaler %s failed: %s", name, e)
         return None, f"AI upscaler {name} failed ({e}); used Lanczos"
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
     _AI_MEMO.put(key, res)
     return res, None
 
@@ -498,16 +602,16 @@ def ocr_status() -> tuple[bool, str]:
     global _OCR_STATUS
     if _OCR_STATUS is None or not _OCR_STATUS[0]:
         if not _tool("tesseract"):
-            _OCR_STATUS = (False, "OCR needs tesseract: sudo pacman -S tesseract tesseract-data-eng")
+            _OCR_STATUS = (False, f"OCR needs tesseract: {install_hint('tesseract')}")
         else:
             try:
                 langs = _run([_tool("tesseract"), "--list-langs"], capture_output=True,
-                                       text=True, timeout=20, env=_tesseract_env()).stdout.split()
+                             text=True, timeout=20, env=_tesseract_env()).stdout.split()
             except (OSError, subprocess.SubprocessError) as e:
                 log.warning("tesseract --list-langs failed: %s", e)
                 langs = []
             _OCR_STATUS = ((True, "OCR ready") if "eng" in langs else
-                           (False, "OCR needs English data: sudo pacman -S tesseract-data-eng"))
+                           (False, f"OCR needs English data: {install_hint('tesseract')}"))
     return _OCR_STATUS
 
 
@@ -518,7 +622,7 @@ def ocr_available() -> bool:
 # --------------------------------------------------------------------------
 # potrace wrapper
 # --------------------------------------------------------------------------
-def _trace_mask(mask: np.ndarray, opts: TraceOptions, scale: int = 1,
+def trace_mask(mask: np.ndarray, opts: TraceOptions, scale: int = 1,
                 keep_hole=None, speckles: int | None = None) -> list[Contour]:
     """Trace a boolean mask (True = filled). Returns contours in original-image
     coordinates (divided by ``scale``).
@@ -541,19 +645,20 @@ def _trace_mask(mask: np.ndarray, opts: TraceOptions, scale: int = 1,
         packed = np.pad(packed, ((0, 0), (0, pad)))
     words = np.ascontiguousarray(packed.view(f">u{word_bytes}").astype(f"=u{word_bytes}"))
     bm = _Bitmap(w, h, words.shape[1], words.ctypes.data_as(ctypes.POINTER(potrace_word)))
-    param = _lib.potrace_param_default()
+    lib = _potrace()
+    param = lib.potrace_param_default()
     try:
         p = param.contents
         p.turdsize = int(opts.speckles if speckles is None else speckles) * scale * scale
         p.alphamax = float(opts.smooth_corners)
         p.opticurve = 1 if opts.optimize_enabled else 0
         p.opttolerance = float(opts.optimize) * scale
-        state = _lib.potrace_trace(param, ctypes.byref(bm))
+        state = lib.potrace_trace(param, ctypes.byref(bm))
     finally:
-        _lib.potrace_param_free(param)
+        lib.potrace_param_free(param)
     if not state or state.contents.status != 0:
         if state:
-            _lib.potrace_state_free(state)
+            lib.potrace_state_free(state)
         raise RuntimeError("potrace failed")
 
     k = 1.0 / scale
@@ -580,14 +685,224 @@ def _trace_mask(mask: np.ndarray, opts: TraceOptions, scale: int = 1,
                     segs.append(("L", pt(seg[2])))
                 else:
                     segs.append(("C", pt(seg[0]) + pt(seg[1]) + pt(seg[2])))
-            contours.append(Contour(pt(c[n - 1][2]), segs))
+            contour = Contour(pt(c[n - 1][2]), segs)
+            if opts.square_corners:
+                contour = _square_corners(contour)
+            contours.append(contour)
             node = pth.next
     finally:
-        _lib.potrace_state_free(state)
+        lib.potrace_state_free(state)
     return contours
 
 
-def _dilate1(m: np.ndarray) -> np.ndarray:
+def _seg_points(p0, kind: str, pts, t: np.ndarray) -> np.ndarray:
+    """Points of one segment (starting at ``p0``) at parameters ``t``."""
+    t = np.asarray(t, float)[:, None]
+    a = np.asarray(p0, float)
+    if kind == "L":
+        return a + (np.asarray(pts, float) - a) * t
+    b, c, d = (np.asarray(pts[i:i + 2], float) for i in (0, 2, 4))
+    s = 1.0 - t
+    return s ** 3 * a + 3 * s * s * t * b + 3 * s * t * t * c + t ** 3 * d
+
+
+def _sub_seg(p0, kind: str, pts, t0: float, t1: float):
+    """The part of a segment between parameters t0 < t1, as a segment."""
+    q0, q3 = _seg_points(p0, kind, pts, [t0, t1])
+    if kind == "L":
+        return "L", (float(q3[0]), float(q3[1]))
+    a = np.asarray(p0, float)
+    b, c, d = (np.asarray(pts[i:i + 2], float) for i in (0, 2, 4))
+
+    def deriv(t):
+        s = 1.0 - t
+        return 3 * (s * s * (b - a) + 2 * s * t * (c - b) + t * t * (d - c))
+
+    k = (t1 - t0) / 3.0
+    q1, q2 = q0 + k * deriv(t0), q3 - k * deriv(t1)
+    return "C", tuple(float(v) for v in (*q1, *q2, *q3))
+
+
+def _fit_line(p: np.ndarray):
+    """Centroid and unit direction (oriented first -> last point) of points."""
+    m = p.mean(0)
+    _, _, vt = np.linalg.svd(p - m, full_matrices=False)
+    d = vt[0]
+    if np.dot(p[-1] - p[0], d) < 0:
+        d = -d
+    return m, d
+
+
+def _square_corners(contour: Contour) -> Contour:
+    """Make bevelled or slightly rounded corners between straight edges sharp
+    again (see the SQ_* constants). Curves and real design details are left
+    as they are: both neighbours must be straight, meet at a clear angle, and
+    the cut must be shallow."""
+    segs = contour.segs
+    if len(segs) < 2 or not contour.closed:
+        return contour
+    starts = [contour.start] + [s[1][-2:] for s in segs[:-1]]
+    outline = _even_samples(starts, segs)
+    if outline is None:
+        return contour
+    p, u, step = outline
+    runs = _straight_runs(p, step)
+    if len(runs) < 2:
+        return contour
+    ops = [op for a, b in zip(runs, runs[1:] + runs[:1])
+           if (op := _corner_between(p, u, step, a, b)) is not None]
+    if not ops:
+        return contour
+    return _with_corners(contour, starts, ops)
+
+
+def _sq_window() -> tuple[int, int]:
+    """(half window, minimum run) in samples."""
+    return int(round(SQ_HALF_WINDOW / SQ_STEP)), int(np.ceil(SQ_RUN_MIN / SQ_STEP))
+
+
+def _even_samples(starts, segs):
+    """Points every ~SQ_STEP along a closed outline, with their parameter
+    u = segment index + t. Returns (points, u, step) or None if the outline is
+    too small to have two straight edges."""
+    n = len(segs)
+    k, run_min = _sq_window()
+    # Every segment as cubic control points (a line is a cubic with its
+    # controls on the chord, which keeps t proportional to the length).
+    p0 = np.asarray(starts, float)
+    p3 = np.array([pts[-2:] for _, pts in segs], float)
+    p1, p2 = p0 + (p3 - p0) / 3.0, p0 + (p3 - p0) * (2.0 / 3.0)
+    curve = np.array([kind == "C" for kind, _ in segs])
+    if curve.any():
+        cp = np.array([pts[:4] for kind, pts in segs if kind == "C"], float)
+        p1[curve], p2[curve] = cp[:, :2], cp[:, 2:]
+    ctrl_len = (np.hypot(*(p1 - p0).T) + np.hypot(*(p2 - p1).T) + np.hypot(*(p3 - p2).T))
+    if ctrl_len.sum() < (2 * (run_min + k) + 4) * SQ_STEP:
+        return None
+
+    # Dense samples (lines need only their end point), then resampled evenly.
+    m = np.where(curve, np.clip(np.ceil(ctrl_len / SQ_DENSE_STEP), 2, SQ_DENSE_MAX), 1)
+    m = m.astype(int)
+    idx = np.repeat(np.arange(n), m)
+    first = np.repeat(np.cumsum(m) - m, m)
+    t = ((np.arange(idx.size) - first + 1) / m[idx])[:, None]
+    s_ = 1.0 - t
+    p_d = (s_ ** 3 * p0[idx] + 3 * s_ * s_ * t * p1[idx] + 3 * s_ * t * t * p2[idx]
+           + t ** 3 * p3[idx])
+    p_d = np.vstack([p0[:1], p_d])
+    u_d = np.concatenate([[0.0], idx + t[:, 0]])
+    arc = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(p_d, axis=0).T))])
+    total = arc[-1]
+    N = int(total / SQ_STEP)
+    if N < 2 * (run_min + k) + 4:
+        return None
+    s = np.arange(N) * (total / N)
+    p = np.column_stack([np.interp(s, arc, p_d[:, 0]), np.interp(s, arc, p_d[:, 1])])
+    return p, np.interp(s, arc, u_d), total / N
+
+
+def _straight_runs(p: np.ndarray, step: float) -> list[tuple[int, int]]:
+    """Cyclic runs of samples whose +- window lies on a line: (first, last)."""
+    N = len(p)
+    k, _ = _sq_window()
+    pp = np.vstack([p[-k:], p, p[:k]])  # cyclic padding
+    a, b = pp[:N], pp[2 * k:2 * k + N]
+    ab = b - a
+    norm = np.hypot(ab[:, 0], ab[:, 1])
+    dev = np.zeros(N)
+    for j in range(1, 2 * k):
+        q = pp[j:j + N] - a
+        dev = np.maximum(dev, np.abs(ab[:, 0] * q[:, 1] - ab[:, 1] * q[:, 0]))
+    straight = (norm > 1.5 * k * step) & (dev <= SQ_STRAIGHT_TOL * np.maximum(norm, 1e-9))
+    if straight.all() or not straight.any():
+        return []
+    off = int(np.flatnonzero(~straight)[0])
+    rolled = np.roll(straight, -off)
+    edges = np.diff(np.concatenate([[0], rolled.astype(np.int8), [0]]))
+    return [((s0 + off) % N, (s1 - 1 + off) % N)
+            for s0, s1 in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1))]
+
+
+def _corner_between(p, u, step, run_a, run_b):
+    """If straight run_a and the next run_b meet in a rounded-off corner:
+    (u where edge a is left, corner point, u where edge b resumes); else None."""
+    N = len(p)
+    _, run_min = _sq_window()
+    (a0, a1), (b0, b1) = run_a, run_b
+    len_a, len_b = (a1 - a0) % N + 1, (b1 - b0) % N + 1
+    gap = (b0 - a1) % N
+    max_gap = int((2 * SQ_HALF_WINDOW + 3 * SQ_CUT_MAX) / step)
+    if len_a < run_min or len_b < run_min or gap < 2 or gap > max_gap:
+        return None
+    fit = max(2, int(SQ_FIT_LEN / step))
+    ia = np.arange(a1 - min(fit, len_a) + 1, a1 + 1) % N
+    ib = np.arange(b0, b0 + min(fit, len_b)) % N
+    c1, d1 = _fit_line(p[ia])
+    c2, d2 = _fit_line(p[ib])
+    n1, n2 = np.array([-d1[1], d1[0]]), np.array([-d2[1], d2[0]])  # normals
+    if (np.abs((p[ia] - c1) @ n1).max() > SQ_FIT_TOL
+            or np.abs((p[ib] - c2) @ n2).max() > SQ_FIT_TOL):
+        return None
+    turn = np.degrees(np.arccos(np.clip(np.dot(d1, d2), -1.0, 1.0)))
+    if not SQ_TURN_MIN <= turn <= SQ_TURN_MAX:
+        return None
+    det = d1[0] * -d2[1] - d1[1] * -d2[0]
+    if abs(det) < 1e-9:
+        return None
+    r = c2 - c1
+    x = c1 + d1 * ((r[0] * -d2[1] - r[1] * -d2[0]) / det)  # where the edges meet
+    reach = SQ_HALF_WINDOW + 2 * SQ_CUT_MAX
+    if not (-SQ_STEP <= np.dot(x - p[a1], d1) <= reach
+            and -SQ_STEP <= np.dot(p[b0] - x, d2) <= reach):
+        return None
+    g = p[np.arange(a1, a1 + gap + 1) % N]  # the piece that would be cut off
+    depth = float(np.hypot(*(g - x).T).min())
+    if not SQ_CUT_MIN <= depth <= SQ_CUT_MAX:
+        return None
+    # The removed piece must lie between the two edges (a bevel, not a bump).
+    inner = np.sign(d1[0] * d2[1] - d1[1] * d2[0])
+    if ((inner * ((g - x) @ n1) < -SQ_STRAIGHT_TOL).any()
+            or (inner * ((g - x) @ n2) < -SQ_STRAIGHT_TOL).any()):
+        return None
+    return float(u[a1]), (float(x[0]), float(x[1])), float(u[b0])
+
+
+def _with_corners(contour: Contour, starts, ops) -> Contour:
+    """The contour with each (u_a, corner, u_b) piece replaced by two lines
+    through the corner."""
+    segs = contour.segs
+    n = len(segs)
+
+    def point(uu):
+        j = min(int(uu), n - 1)
+        q = _seg_points(starts[j], segs[j][0], segs[j][1], [uu - j])[0]
+        return float(q[0]), float(q[1])
+
+    def pieces(ua, ub):
+        """Segments covering the outline from parameter ua to ub (cyclic)."""
+        if ub < ua:
+            ub += n
+        out = []
+        j = int(np.floor(ua))
+        while j < ub:
+            t0, t1 = max(ua - j, 0.0), min(ub - j, 1.0)
+            if t1 - t0 > 1e-9:
+                jj = j % n
+                out.append(_sub_seg(starts[jj], segs[jj][0], segs[jj][1], t0, t1))
+            j += 1
+        return out
+
+    ops = sorted(ops)
+    new_segs = []
+    cur = ops[0][2]
+    for ua, x, ub in ops[1:] + ops[:1]:
+        new_segs += pieces(cur, ua)
+        new_segs += [("L", x), ("L", point(ub))]
+        cur = ub
+    return Contour(point(ops[0][2]), new_segs, contour.closed)
+
+
+def dilate1(m: np.ndarray) -> np.ndarray:
     out = m.copy()
     out[1:] |= m[:-1]
     out[:-1] |= m[1:]
@@ -596,7 +911,7 @@ def _dilate1(m: np.ndarray) -> np.ndarray:
     return out
 
 
-def _hole_checker(below: np.ndarray):
+def hole_checker(below: np.ndarray):
     """keep_hole callback: keep a hole only if it would reveal pixels that are
     painted *below* this layer (earlier layers / transparency)."""
     H, W = below.shape
@@ -647,7 +962,7 @@ _M_XYZ = np.array([[0.4124564, 0.3575761, 0.1804375],
 _WHITE = np.array([0.95047, 1.0, 1.08883], np.float32)
 
 
-def _srgb_to_lab(rgb: np.ndarray) -> np.ndarray:
+def srgb_to_lab(rgb: np.ndarray) -> np.ndarray:
     c = np.asarray(rgb, np.float32) / 255.0
     c = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
     xyz = (c @ _M_XYZ.T) / _WHITE
@@ -666,7 +981,7 @@ def _grid_lab():
         if _GRID_LAB is None:
             v = np.arange(64, dtype=np.float32) * 4 + 2
             r, g, b = np.meshgrid(v, v, v, indexing="ij")
-            _GRID_LAB = _srgb_to_lab(np.stack([r, g, b], -1).reshape(-1, 3))
+            _GRID_LAB = srgb_to_lab(np.stack([r, g, b], -1).reshape(-1, 3))
     return _GRID_LAB
 
 
@@ -675,7 +990,7 @@ def _grid_key(rgb: np.ndarray) -> np.ndarray:
     return (q[..., 0] << 12) | (q[..., 1] << 6) | q[..., 2]
 
 
-def _luminance(rgb: np.ndarray) -> np.ndarray:
+def luminance(rgb: np.ndarray) -> np.ndarray:
     rgb = rgb.astype(np.float32)
     return (0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]) / 255.0
 
@@ -683,7 +998,7 @@ def _luminance(rgb: np.ndarray) -> np.ndarray:
 # --------------------------------------------------------------------------
 # Preprocessing
 # --------------------------------------------------------------------------
-def _bilateral(rgb: np.ndarray, strength: float) -> np.ndarray:
+def bilateral(rgb: np.ndarray, strength: float) -> np.ndarray:
     """Edge-preserving smoothing: flattens JPEG noise, keeps text edges sharp."""
     if strength <= 0:
         return rgb
@@ -705,16 +1020,21 @@ def _bilateral(rgb: np.ndarray, strength: float) -> np.ndarray:
     return np.clip(acc / wsum[..., None] + 0.5, 0, 255).astype(np.uint8)
 
 
+def sobel(g: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Sobel gradients (x, y) of a 2-D array; the 1 px border is 0."""
+    gx = np.zeros_like(g)
+    gy = np.zeros_like(g)
+    gx[1:-1, 1:-1] = (g[:-2, 2:] + 2 * g[1:-1, 2:] + g[2:, 2:]
+                      - g[:-2, :-2] - 2 * g[1:-1, :-2] - g[2:, :-2])
+    gy[1:-1, 1:-1] = (g[2:, :-2] + 2 * g[2:, 1:-1] + g[2:, 2:]
+                      - g[:-2, :-2] - 2 * g[:-2, 1:-1] - g[:-2, 2:])
+    return gx, gy
+
+
 def _edge_mask(rgb: np.ndarray, threshold: float, scale: int) -> np.ndarray:
     img = Image.fromarray(rgb).convert("L").filter(ImageFilter.GaussianBlur(1.0 * scale))
     gray = np.asarray(img, dtype=np.float32)
-    gx = np.zeros_like(gray)
-    gy = np.zeros_like(gray)
-    gx[1:-1, 1:-1] = (gray[:-2, 2:] + 2 * gray[1:-1, 2:] + gray[2:, 2:]
-                      - gray[:-2, :-2] - 2 * gray[1:-1, :-2] - gray[2:, :-2])
-    gy[1:-1, 1:-1] = (gray[2:, :-2] + 2 * gray[2:, 1:-1] + gray[2:, 2:]
-                      - gray[:-2, :-2] - 2 * gray[:-2, 1:-1] - gray[:-2, 2:])
-    mag = np.hypot(gx, gy)
+    mag = np.hypot(*sobel(gray))
     mx = mag.max()
     if mx <= 0:
         return np.zeros(gray.shape, bool)
@@ -754,14 +1074,11 @@ _OCR_MEMO = _Memo()
 
 def _run_tesseract(gray: Image.Image, factor: int) -> list[OcrWord]:
     """Words in original coordinates (input was upscaled by ``factor``)."""
-    tmp = tempfile.mkdtemp(prefix="imgtrace-")
-    try:
+    with tempfile.TemporaryDirectory(prefix="imgtrace-", ignore_cleanup_errors=True) as tmp:
         path = os.path.join(tmp, "in.png")
         gray.save(path)
         proc = _run([_tool("tesseract"), path, "stdout", "--psm", "11", "tsv"],
-                              capture_output=True, text=True, timeout=120, env=_tesseract_env())
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+                    capture_output=True, text=True, timeout=120, env=_tesseract_env())
     if proc.returncode != 0 or (proc.stderr.strip() and not proc.stdout.strip()):
         log.warning("tesseract failed: %s", proc.stderr.strip()[-300:])
     words = []
@@ -904,7 +1221,7 @@ def _apply_ocr(rgb1x: np.ndarray, opts: TraceOptions):
         # from luminance (kept sharp by JPEG); summing (p - bg) over the box and
         # dividing by the summed coverage recovers the true color even though
         # JPEG smears chroma into halos.
-        dl = _luminance(box) * 255 - float(_luminance(bg[None])[0] * 255)
+        dl = luminance(box) * 255 - float(luminance(bg[None])[0] * 255)
         sgn = 1.0 if dl.max() >= -dl.min() else -1.0
         span = float(np.percentile(dl * sgn, 97))
         if span < OCR_MIN_LUMA_RANGE:
@@ -944,7 +1261,7 @@ def _cluster_colors(px: np.ndarray, merge_de: float):
     bins, inv, counts = np.unique(key, return_inverse=True, return_counts=True)
     means = np.stack([np.bincount(inv, px[:, c].astype(np.float64), len(bins))
                       for c in range(3)], 1) / counts[:, None]
-    labs = _srgb_to_lab(means)
+    labs = srgb_to_lab(means)
     order = np.argsort(-counts)
     cap = len(order)
     c_lab = np.zeros((cap, 3), np.float32)
@@ -976,7 +1293,7 @@ def _cluster_colors(px: np.ndarray, merge_de: float):
 def _nearest_lut(pal_rgb):
     """For every 6-bit grid cell: index of nearest palette color (CIELAB) and
     whether it is within PURE_DE of it."""
-    pal_lab = _srgb_to_lab(np.array(pal_rgb))
+    pal_lab = srgb_to_lab(np.array(pal_rgb))
     d = ((_grid_lab()[:, None, :] - pal_lab[None]) ** 2).sum(-1)
     return d.argmin(1).astype(np.int32), np.sqrt(d.min(1)) <= PURE_DE
 
@@ -993,7 +1310,7 @@ def _prune_fringes(rgb1x, mask1x, clusters, fringe_pct):
     same = (P[:-2, 1:-1] == L) & (P[2:, 1:-1] == L) & (P[1:-1, :-2] == L) & (P[1:-1, 2:] == L)
     interior = np.bincount(L[same & (L >= 0)], minlength=len(clusters)) / np.maximum(
         np.bincount(L[L >= 0], minlength=len(clusters)), 1)
-    wlab = _srgb_to_lab(np.array([c for c, _ in clusters])) * LUMA_WEIGHTS
+    wlab = srgb_to_lab(np.array([c for c, _ in clusters])) * LUMA_WEIGHTS
     fringe_px = total * fringe_pct / 100.0
     near_cache = {}
 
@@ -1003,7 +1320,7 @@ def _prune_fringes(rgb1x, mask1x, clusters, fringe_pct):
             near_cache[j] = np.asarray(m) > 0
         return near_cache[j]
 
-    def is_tint(i, mi, d):
+    def is_tint(mi, d):
         return any(d[a] < FRINGE_TINT_DE and near(kept[a])[mi].mean() > FRINGE_TINT_NEAR
                    for a in range(len(kept)))
 
@@ -1027,7 +1344,7 @@ def _prune_fringes(rgb1x, mask1x, clusters, fringe_pct):
             mi = L == i
             big = wlab[kept]
             d = np.sqrt(((big - wlab[i]) ** 2).sum(1))
-            if is_tint(i, mi, d) or is_blend(i, mi, big):
+            if is_tint(mi, d) or is_blend(i, mi, big):
                 continue
         kept.append(i)
     return [clusters[i] for i in kept]
@@ -1037,7 +1354,7 @@ def _reduce_colors(clusters, n):
     """Merge the most similar pair until at most n colors remain."""
     kept = list(clusters)
     while len(kept) > max(1, n):
-        lab = _srgb_to_lab(np.array([c for c, _ in kept]))
+        lab = srgb_to_lab(np.array([c for c, _ in kept]))
         d = ((lab[:, None] - lab[None]) ** 2).sum(-1)
         np.fill_diagonal(d, np.inf)
         a, b = np.unravel_index(d.argmin(), d.shape)
@@ -1052,7 +1369,7 @@ def _reduce_colors(clusters, n):
 _NEIGHBORS = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
 
 
-def _absorb_minor(lab: np.ndarray, unresolved: np.ndarray, src: np.ndarray,
+def absorb_minor(lab: np.ndarray, unresolved: np.ndarray, src: np.ndarray,
                   pal: np.ndarray) -> None:
     """Assign unresolved pixels (blends, specks) to the nearest color among the
     colors present around them, growing inwards. Picking the nearest (not the
@@ -1114,17 +1431,16 @@ class _Ctx:
     rgb: np.ndarray  # upscaled
     opaque: np.ndarray
     check: Callable[[], None]  # raises Cancelled
-    report: Callable[[float, str], None] = lambda fraction, label: None
+    report: Callable[..., None] = lambda fraction, label, layer=None: None
 
     def layer_progress(self, i: int, n: int):
         """Tracing layer i of n: the last half of the progress bar."""
-        self.report(0.5 + 0.48 * i / max(n, 1), f"Tracing layers {i + 1}/{n}" if n > 1 else "Tracing")
+        self.report(0.5 + 0.48 * i / max(n, 1),
+                    f"Tracing layers {i + 1}/{n}" if n > 1 else "Tracing",
+                    (i + 1, n) if n > 1 else None)
 
     def trace(self, mask, **kw) -> list[Contour]:
-        return _trace_mask(mask, self.opts, self.scale, **kw)
-
-    def quantize(self, n):
-        return _quantize(self, n)
+        return trace_mask(mask, self.opts, self.scale, **kw)
 
 
 def _quantize(ctx: _Ctx, n: int):
@@ -1173,7 +1489,7 @@ def _quantize(ctx: _Ctx, n: int):
     if unresolved.any():
         lab[unresolved] = -2  # not a vote
         ctx.report(0.44, "Sorting edge pixels")
-        _absorb_minor(lab, unresolved, rgb, np.array(palette, np.float32))
+        absorb_minor(lab, unresolved, rgb, np.array(palette, np.float32))
     ctx.check()
     ctx.report(0.47, "Smoothing shapes")
     lab = _smooth_labels(lab, len(palette), opts.edge_smooth * ctx.scale)
@@ -1181,7 +1497,7 @@ def _quantize(ctx: _Ctx, n: int):
 
 
 def _mode_brightness(ctx: _Ctx) -> list[Layer]:
-    mask = _luminance(ctx.rgb) < ctx.opts.threshold
+    mask = luminance(ctx.rgb) < ctx.opts.threshold
     if ctx.opts.invert:
         mask = ~mask
     ctx.layer_progress(0, 1)
@@ -1197,14 +1513,14 @@ def _mode_edge(ctx: _Ctx) -> list[Layer]:
 
 
 def _mode_centerline(ctx: _Ctx) -> list[Layer]:
-    from centerline import trace_centerline
     opts, scale = ctx.opts, ctx.scale
-    mask = _luminance(ctx.rgb) < opts.threshold
+    mask = luminance(ctx.rgb) < opts.threshold
     if opts.invert:
         mask = ~mask
     mask &= ctx.opaque
     ctx.layer_progress(0, 1)
-    contours, width = trace_centerline(mask, scale, min_length=max(2.0, opts.speckles * 2.0))
+    strokes, width = trace_centerline(mask, scale, min_length=max(2.0, opts.speckles * 2.0))
+    contours = [Contour(*stroke) for stroke in strokes]
     ink = mask[::scale, ::scale][:ctx.rgb1.shape[0], :ctx.rgb1.shape[1]]
     color = tuple(int(v) for v in np.median(ctx.rgb1[ink], axis=0)) if ink.any() else (0, 0, 0)
     sw = opts.stroke_width if opts.stroke_width > 0 else max(0.5, width)
@@ -1212,7 +1528,7 @@ def _mode_centerline(ctx: _Ctx) -> list[Layer]:
 
 
 def _mode_quant(ctx: _Ctx) -> list[Layer]:
-    lab, palette = ctx.quantize(ctx.opts.quant_colors)
+    lab, palette = _quantize(ctx, ctx.opts.quant_colors)
     order = sorted(range(len(palette)), key=lambda i: sum(palette[i]))
     rank = np.zeros(len(palette) + 1, np.int32)  # last slot catches label -1
     for r, i in enumerate(order):
@@ -1226,7 +1542,7 @@ def _mode_quant(ctx: _Ctx) -> list[Layer]:
 
 def _mode_gray_steps(ctx: _Ctx) -> list[Layer]:
     opts = ctx.opts
-    lum = _luminance(ctx.rgb)
+    lum = luminance(ctx.rgb)
     n = max(1, opts.scans)
     thresholds = [(k + 1) / (n + 1) for k in range(n)]
     layers = []
@@ -1244,7 +1560,7 @@ def _mode_gray_steps(ctx: _Ctx) -> list[Layer]:
 
 def _mode_colors(ctx: _Ctx) -> list[Layer]:
     opts = ctx.opts
-    lab, palette = ctx.quantize(opts.scans)
+    lab, palette = _quantize(ctx, opts.scans)
     counts = [int((lab == k).sum()) for k in range(len(palette))]
     # Most common color (background) first, smaller shapes on top.
     order = [k for k in sorted(range(len(palette)), key=lambda k: -counts[k]) if counts[k]]
@@ -1256,7 +1572,7 @@ def _mode_colors(ctx: _Ctx) -> list[Layer]:
     # Contrast-adaptive speckles: a tiny shape whose color is close to one
     # already painted below (JPEG halo, shade noise) uses ``noise_speckles``;
     # distinct colors (text, icons) keep ``speckles`` so small letters survive.
-    wlab = _srgb_to_lab(np.array(palette, np.float32)) * LUMA_WEIGHTS if palette else None
+    wlab = srgb_to_lab(np.array(palette, np.float32)) * LUMA_WEIGHTS if palette else None
     painted, layers = [], []
     for i, k in enumerate(order):
         ctx.check()
@@ -1268,7 +1584,7 @@ def _mode_colors(ctx: _Ctx) -> list[Layer]:
                 sp = opts.noise_speckles
         painted.append(k)
         if opts.stack:
-            contours = ctx.trace(_dilate1(own) & ctx.opaque, keep_hole=_hole_checker(below),
+            contours = ctx.trace(dilate1(own) & ctx.opaque, keep_hole=hole_checker(below),
                                  speckles=sp)
         else:
             contours = ctx.trace(own, speckles=sp)
@@ -1291,10 +1607,13 @@ assert set(_MODE_FUNCS) == set(MODE_IDS)
 
 def trace(img: Image.Image, opts: TraceOptions,
           cancelled: Callable[[], bool] = lambda: False,
-          progress: Callable[[float, str], None] | None = None) -> TraceResult:
+          progress: Callable[[float, str, tuple[int, int] | None], None] | None = None
+          ) -> TraceResult:
     """Trace ``img`` with ``opts``. Raises Cancelled as soon as ``cancelled()``
     returns true (checked between stages and layers). ``progress(fraction,
-    label)`` is called as the work advances (fraction 0..1)."""
+    label, layer)`` is called as the work advances: fraction 0..1, a readable
+    stage label, and ``layer`` = (number, count) while tracing several layers
+    (else None)."""
     if opts.mode not in _MODE_FUNCS:
         raise ValueError(f"unknown mode {opts.mode!r}")
 
@@ -1302,9 +1621,9 @@ def trace(img: Image.Image, opts: TraceOptions,
         if cancelled():
             raise Cancelled()
 
-    def report(fraction: float, label: str):
+    def report(fraction: float, label: str, layer: tuple[int, int] | None = None):
         if progress is not None:
-            progress(min(max(fraction, 0.0), 1.0), label)
+            progress(min(max(fraction, 0.0), 1.0), label, layer)
 
     report(0.0, "Preparing")
 
@@ -1320,7 +1639,7 @@ def trace(img: Image.Image, opts: TraceOptions,
     rgb1 = np.asarray(Image.alpha_composite(white, img).convert("RGB"))
     if opts.denoise > 0:
         report(0.03, "Removing noise")
-    rgb1 = _bilateral(rgb1, opts.denoise)
+    rgb1 = bilateral(rgb1, opts.denoise)
     check()
 
     texts: list[TextItem] = []

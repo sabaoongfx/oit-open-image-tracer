@@ -20,7 +20,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from image_tracer import APP_ID  # noqa: E402
+from presets import APP_ID  # noqa: E402
 
 DATA = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
 ICONS_SRC = os.path.join(ROOT, "assets", "icons", "hicolor")

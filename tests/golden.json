@@ -11,7 +11,7 @@
    "#8b5a2b"
   ],
   "paths": 12,
-  "nodes": 237,
+  "nodes": 354,
   "texts": []
  },
  "mode_brightness": {
@@ -19,7 +19,7 @@
    "#000000"
   ],
   "paths": 21,
-  "nodes": 245,
+  "nodes": 284,
   "texts": []
  },
  "mode_centerline": {
@@ -35,7 +35,7 @@
    "#000000"
   ],
   "paths": 22,
-  "nodes": 327,
+  "nodes": 473,
   "texts": []
  },
  "mode_multi_grays": {
@@ -50,7 +50,7 @@
    "#5b5b5b"
   ],
   "paths": 16,
-  "nodes": 313,
+  "nodes": 435,
   "texts": []
  },
  "mode_multi_brightness": {
@@ -65,7 +65,7 @@
    "#0e0e0e"
   ],
   "paths": 73,
-  "nodes": 1816,
+  "nodes": 2060,
   "texts": []
  },
  "mode_quant": {
@@ -73,7 +73,7 @@
    "#000000"
   ],
   "paths": 4,
-  "nodes": 74,
+  "nodes": 139,
   "texts": []
  },
  "preset_logo": {
@@ -83,7 +83,7 @@
    "#ffb400"
   ],
   "paths": 3,
-  "nodes": 58,
+  "nodes": 72,
   "texts": []
  },
  "preset_screenshot": {
@@ -171,7 +171,7 @@
    "#ffffff"
   ],
   "paths": 3,
-  "nodes": 53,
+  "nodes": 65,
   "texts": []
  },
  "remove_background": {
@@ -185,7 +185,7 @@
    "#8b5a2b"
   ],
   "paths": 11,
-  "nodes": 185,
+  "nodes": 283,
   "texts": []
  },
  "no_stack": {
@@ -200,7 +200,7 @@
    "#8b5a2b"
   ],
   "paths": 19,
-  "nodes": 230,
+  "nodes": 432,
   "texts": []
  }
 }

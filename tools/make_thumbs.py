@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Generate the predefined example thumbnails shown on the Mode and Preset
-buttons. Draws small sample images, traces them with our own engine and
+buttons: traces the sample images (assets/samples) with our own engine and
 renders the SVG results to PNG (2x for HiDPI).
 
-    python3 tools/make_thumbs.py
+    python3 tools/make_thumbs.py              # thumbnails from the saved samples
+    python3 tools/make_thumbs.py --samples    # first redraw the samples too
+
+The samples are also the inputs of tests/golden.json, so they are only
+redrawn on request (a new Pillow can encode them differently); after
+--samples, check the golden results.
 """
 from __future__ import annotations
 
@@ -127,12 +132,22 @@ def render(result: te.TraceResult, name: str):
     print("wrote", os.path.relpath(out, ROOT))
 
 
-def save_sample(img, name):
-    """Save a sample (JPEG for screenshots, so it has real compression noise)
-    and reload it the way the app would."""
-    p = os.path.join(SAMPLES, name)
-    img.save(p, **({"quality": 82} if name.endswith(".jpg") else {}))
-    return te.load_image(p)
+SAMPLE_DRAWINGS = {"cartoon.png": cartoon, "logo.png": logo, "ui.jpg": ui,
+                   "sketch.png": sketch}
+
+
+def save_samples():
+    """Draw and save the samples (JPEG for screenshots, so they have real
+    compression noise)."""
+    os.makedirs(SAMPLES, exist_ok=True)
+    for name, draw in SAMPLE_DRAWINGS.items():
+        draw().save(os.path.join(SAMPLES, name), **({"quality": 82} if name.endswith(".jpg") else {}))
+        print("wrote", os.path.relpath(os.path.join(SAMPLES, name), ROOT))
+
+
+def load_sample(name):
+    """A saved sample, loaded the way the app would."""
+    return te.load_image(os.path.join(SAMPLES, name))
 
 
 # Per-mode settings that make the shared cartoon sample look its best.
@@ -150,14 +165,12 @@ PRESET_SAMPLE_OPTIONS = {"sketch": dict(threshold=0.5)}
 
 
 def main():
-    os.makedirs(SAMPLES, exist_ok=True)
+    if "--samples" in sys.argv[1:]:
+        save_samples()
     os.makedirs(THUMBS, exist_ok=True)
-    cartoon_img = save_sample(cartoon(), "cartoon.png")
-    samples = {
-        "logo": save_sample(logo(), "logo.png"),
-        "ui": save_sample(ui(), "ui.jpg"),
-        "sketch": save_sample(sketch(), "sketch.png"),
-    }
+    cartoon_img = load_sample("cartoon.png")
+    samples = {"logo": load_sample("logo.png"), "ui": load_sample("ui.jpg"),
+               "sketch": load_sample("sketch.png")}
 
     for m in P.MODES:
         r = te.trace(cartoon_img, te.TraceOptions(mode=m.id, **MODE_SAMPLE_OPTIONS.get(m.id, {})))

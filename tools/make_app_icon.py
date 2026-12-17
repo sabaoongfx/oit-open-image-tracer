@@ -24,7 +24,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
-from image_tracer import APP_ID  # noqa: E402
+from presets import APP_ID  # noqa: E402
 
 SRC = next(os.path.join(ROOT, "assets", f"icon-source.{e}") for e in ("png", "jpg", "jpeg")
            if os.path.exists(os.path.join(ROOT, "assets", f"icon-source.{e}")))

@@ -31,7 +31,8 @@ SOFT_LEVELS = (0.035, 0.09)  # luminance deviation from the region's gradient (0
 SOFT_MIN_BLOB = 400      # px; smallest soft shape
 SOFT_BLUR = 10.0         # px blur of soft shapes
 SOFT_DEV_BLUR = 12       # px smoothing of the deviation map before outlining
-SOFT_TRACE = te.TraceOptions(speckles=50, smooth_corners=1.33, optimize=2.0)
+SOFT_TRACE = te.TraceOptions(speckles=50, smooth_corners=1.33, optimize=2.0,
+                             square_corners=False)
 SHADOW_TOUCH = 0.15      # share of a soft shape's rim on other objects -> shadow
 MERGE_EDGE = float(os.environ.get("MERGE_EDGE", "0"))  # >0: merge regions with weak borders
 SOFT_MODE = os.environ.get("SOFT_MODE", "off")  # "all" | "shadows" | "off"
@@ -95,16 +96,10 @@ def label_components(mask: np.ndarray) -> np.ndarray:
 
 
 def edge_map(rgb: np.ndarray) -> np.ndarray:
-    lab = te._srgb_to_lab(rgb)
+    lab = te.srgb_to_lab(rgb)
     mag = np.zeros(rgb.shape[:2], np.float32)
     for c in range(3):
-        g = lab[..., c]
-        gx = np.zeros_like(g)
-        gy = np.zeros_like(g)
-        gx[1:-1, 1:-1] = (g[:-2, 2:] + 2 * g[1:-1, 2:] + g[2:, 2:]
-                          - g[:-2, :-2] - 2 * g[1:-1, :-2] - g[2:, :-2])
-        gy[1:-1, 1:-1] = (g[2:, :-2] + 2 * g[2:, 1:-1] + g[2:, 2:]
-                          - g[:-2, :-2] - 2 * g[:-2, 1:-1] - g[:-2, 2:])
+        gx, gy = te.sobel(lab[..., c])
         mag += gx * gx + gy * gy
     return np.sqrt(mag) / 4.0  # ~ delta-E per pixel
 
@@ -190,8 +185,8 @@ def soft_shapes(rgb, own, fill, k, clip_id, opts, defs, shadows_only=False):
     and clipped to the region."""
     ys, xs = np.nonzero(own)
     base = np.zeros(own.shape, np.float32)
-    lum_px = te._luminance(rgb[ys, xs])
-    base[ys, xs] = lum_px - te._luminance(fill_colors(fill, xs, ys))
+    lum_px = te.luminance(rgb[ys, xs])
+    base[ys, xs] = lum_px - te.luminance(fill_colors(fill, xs, ys))
     # Blur in 8 bits (Pillow can't blur float images): 128 = no deviation.
     enc = np.clip(np.round(base * 255 + 128), 0, 255).astype(np.uint8)
     dev = (np.asarray(Image.fromarray(enc).filter(ImageFilter.GaussianBlur(SOFT_DEV_BLUR)),
@@ -213,7 +208,7 @@ def soft_shapes(rgb, own, fill, k, clip_id, opts, defs, shadows_only=False):
                     ring = _filter(m, ImageFilter.MaxFilter(7)) & ~m
                     if (ring & ~own).sum() < SHADOW_TOUCH * max(ring.sum(), 1):
                         continue
-                paths = te._trace_mask(m, SOFT_TRACE, 1)  # smooth curves: they get blurred anyway
+                paths = te.trace_mask(m, SOFT_TRACE, 1)  # smooth curves: they get blurred anyway
                 if not paths:
                     continue
                 f = fit_fill(rgb, m, f"{k}s{sign}{int(level * 1000)}_{c}")
@@ -227,17 +222,22 @@ def soft_shapes(rgb, own, fill, k, clip_id, opts, defs, shadows_only=False):
 
 def _path_with_fill(fill, d, defs, extra=""):
     if fill[0] == "flat":
-        return f'<path fill="{te._hex(fill[1])}"{extra} d="{d}"/>'
+        return f'<path fill="{te.hex_color(fill[1])}"{extra} d="{d}"/>'
     _, p0, p1, stops, gid = fill
-    st = "".join(f'<stop offset="{o:.3f}" stop-color="{te._hex(c)}"/>' for o, c in stops)
+    st = "".join(f'<stop offset="{o:.3f}" stop-color="{te.hex_color(c)}"/>' for o, c in stops)
     defs.append(f'<linearGradient id="{gid}" gradientUnits="userSpaceOnUse" '
                 f'x1="{p0[0]:.1f}" y1="{p0[1]:.1f}" x2="{p1[0]:.1f}" y2="{p1[1]:.1f}">'
                 f'{st}</linearGradient>')
     return f'<path fill="url(#{gid})"{extra} d="{d}"/>'
 
 
-def fit_fill(rgb, mask, region_id):
-    """Flat color or a linear gradient (with stops sampled along its axis)."""
+def fit_fill(rgb, mask, region_id, interior=None):
+    """Flat color or a linear gradient (with stops sampled along its axis).
+    `interior` (mask minus edge pixels) is used when it is big enough: in thin
+    shapes most pixels are anti-aliased edges that pull the color toward the
+    neighbour."""
+    if interior is not None and interior.sum() >= 30:
+        mask = interior
     ys, xs = np.nonzero(mask)
     px = rgb[ys, xs].astype(np.float64)
     if len(px) < 30:
@@ -275,7 +275,7 @@ def vectorize(path: str) -> str:
     W, H = img.size
     arr = np.asarray(img)
     alpha = arr[..., 3]
-    rgb = te._bilateral(np.ascontiguousarray(arr[..., :3]), 0.6)
+    rgb = te.bilateral(np.ascontiguousarray(arr[..., :3]), 0.6)
     semi = (alpha >= 10) & (alpha < 250)
     core = _filter(semi, ImageFilter.MinFilter(GLOW_BAND))  # survives only in wide bands
     glow = semi & _filter(core, ImageFilter.MaxFilter(GLOW_BAND + 2))
@@ -321,12 +321,13 @@ def vectorize(path: str) -> str:
     means = np.array([np.median(rgb[labels == r], 0) for r in big], np.float32)
     unresolved = solid & (lab < 0)
     lab[unresolved] = -2
-    te._absorb_minor(lab, unresolved, rgb, means)  # edges / specks -> nearest neighbour
+    te.absorb_minor(lab, unresolved, rgb, means)  # edges / specks -> nearest neighbour
     if MERGE_EDGE > 0:
         lab = _merge_weak(lab, mag)
     lab = _recover_details(lab, rgb, solid)
 
-    opts = te.TraceOptions(speckles=2, smooth_corners=1.0, optimize=0.2)
+    # Traced at full size, so corners are not rounded by upscaling: no squaring.
+    opts = te.TraceOptions(speckles=2, smooth_corners=1.0, optimize=0.2, square_corners=False)
     order = sorted(range(lab.max() + 1), key=lambda k: -int((lab == k).sum()))
     below = ~solid
     defs, body = [], []
@@ -335,23 +336,23 @@ def vectorize(path: str) -> str:
         # half transparent, plus the solid object it surrounds (drawn on top).
         near = _filter(glow, ImageFilter.MaxFilter(GLOW_REACH))
         shape = (glow & (alpha >= 128)) | (solid & near)
-        glow_paths = te._trace_mask(shape, opts, 1)
+        glow_paths = te.trace_mask(shape, opts, 1)
         if glow_paths:
             layer = te.Layer((0, 0, 0), glow_paths)
             defs.append('<filter id="glow" x="-20%" y="-20%" width="140%" height="140%">'
                         f'<feGaussianBlur stdDeviation="{GLOW_BLUR}"/></filter>')
-            body.append(f'<path fill="{te._hex(tuple(int(v) for v in glow_color))}" '
+            body.append(f'<path fill="{te.hex_color(tuple(int(v) for v in glow_color))}" '
                         f'filter="url(#glow)" d="{layer.svg_d()}"/>')
     for k in order:
         own = lab == k
         if not own.any():
             continue
-        contours = te._trace_mask(te._dilate1(own) & solid, opts, 1,
-                                  keep_hole=te._hole_checker(below))
+        contours = te.trace_mask(te.dilate1(own) & solid, opts, 1,
+                                  keep_hole=te.hole_checker(below))
         below |= own
         if not contours:
             continue
-        fill = fit_fill(rgb, own, k)
+        fill = fit_fill(rgb, own, k, own & ~edges)
         d = te.Layer((0, 0, 0), contours).svg_d()
         body.append(_path_with_fill(fill, d, defs))
         if own.sum() >= SOFT_MIN_REGION and SOFT_MODE != "off":

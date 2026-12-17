@@ -10,7 +10,9 @@ import sys
 from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-APP_ID = "io.github.sabaoongfx.OpenImageTracer"
+sys.path.insert(0, ROOT)
+
+from presets import APP_ID  # noqa: E402
 src = Image.open(os.path.join(ROOT, "assets", "icons", "hicolor", "512x512", "apps",
                               APP_ID + ".png")).convert("RGBA")
 out = sys.argv[1]

@@ -149,6 +149,76 @@ class Engine(unittest.TestCase):
         self.assertEqual(summary(flat)["colors"][0], "#ffffff")
 
 
+def outline_points(contour, per_seg=8):
+    """Points along a contour (curves sampled), for shape checks."""
+    pts, p0 = [], contour.start
+    for kind, seg in contour.segs:
+        ts = np.linspace(0, 1, per_seg + 1)[1:]
+        pts += [tuple(q) for q in te._seg_points(p0, kind, seg, ts)]
+        p0 = seg[-2:]
+    return np.array(pts)
+
+
+def corner_gap(contour, corner):
+    return float(np.hypot(*(outline_points(contour) - corner).T).min())
+
+
+class SquareCorners(unittest.TestCase):
+    @staticmethod
+    def bevelled_square(cut=1.0):
+        # 20 x 20 square at (10, 10) with each corner cut by `cut` px.
+        c = cut
+        pts = [(10 + c, 10), (30 - c, 10), (30, 10 + c), (30, 30 - c), (30 - c, 30),
+               (10 + c, 30), (10, 30 - c), (10, 10 + c)]
+        return te.Contour(pts[-1], [("L", p) for p in pts])
+
+    def test_bevel_becomes_sharp(self):
+        out = te._square_corners(self.bevelled_square())
+        for corner in [(10, 10), (30, 10), (30, 30), (10, 30)]:
+            self.assertLess(corner_gap(out, corner), 0.05, corner)
+
+    def test_deep_cut_is_design(self):
+        # A 4 px chamfer is beyond SQ_CUT_MAX: kept as drawn.
+        sq = self.bevelled_square(cut=4.0)
+        self.assertEqual(te._square_corners(sq), sq)
+
+    def test_circle_unchanged(self):
+        # Circle of radius 12 from four cubic arcs.
+        r, k, cx, cy = 12.0, 0.5523 * 12.0, 20.0, 20.0
+        segs = [("C", (cx + r, cy + k, cx + k, cy + r, cx, cy + r)),
+                ("C", (cx - k, cy + r, cx - r, cy + k, cx - r, cy)),
+                ("C", (cx - r, cy - k, cx - k, cy - r, cx, cy - r)),
+                ("C", (cx + k, cy - r, cx + r, cy - k, cx + r, cy))]
+        circle = te.Contour((cx + r, cy), segs)
+        self.assertEqual(te._square_corners(circle), circle)
+
+    def test_traced_square_and_discs(self):
+        # Upscaling and edge smoothing round the square's corners; the option
+        # makes them sharp and leaves discs of several sizes as they were.
+        from PIL import Image, ImageDraw
+        im = Image.new("RGB", (120, 60), "white")
+        d = ImageDraw.Draw(im)
+        d.rectangle((5, 5, 24, 24), fill="black")
+        for x0, r in ((35, 10), (60, 6), (80, 15)):
+            d.ellipse((x0, 5, x0 + 2 * r - 1, 5 + 2 * r - 1), fill="black")
+        corners = [(5, 5), (25, 5), (25, 25), (5, 25)]
+        boxes = {}
+        for sq in (False, True):
+            res = te.trace(im, te.TraceOptions(mode="multi_colors", square_corners=sq))
+            black = [c for layer in res.layers if layer.color == (0, 0, 0)
+                     for c in layer.contours]
+            black.sort(key=lambda c: outline_points(c)[:, 0].min())
+            gaps = [corner_gap(black[0], q) for q in corners]
+            if sq:
+                self.assertLess(max(gaps), 0.3)
+            else:
+                self.assertGreater(min(gaps), 0.5)
+            boxes[sq] = [np.concatenate([outline_points(c).min(0), outline_points(c).max(0)])
+                         for c in black[1:]]
+        self.assertEqual(len(boxes[True]), 3)
+        np.testing.assert_allclose(boxes[True], boxes[False], atol=0.01)
+
+
 @unittest.skipUnless(te.ocr_available(), "tesseract with English data not installed")
 class Ocr(unittest.TestCase):
     def test_screenshot_text(self):
