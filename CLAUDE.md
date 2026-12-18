@@ -121,11 +121,20 @@ Release state:
 - v0.1.2 — published 2026-11-04: all formats including a working MSI
   (absolute WiX paths, build fails if the MSI is < 20 MB, MSI installed on the
   runner and self-tested).
-- On `main` since v0.1.2 (CI run 43086108286 on 2026-11-11: all jobs and
-  self-tests green, Windows MSI 70 MB): helper tools run without console
-  windows on Windows (`_run`, CREATE_NO_WINDOW), drop-zone first screen,
-  tracing progress card. Not released yet; the next release would be v0.1.3
-  (bump VERSION, PKGBUILD `pkgver`, spec `Version`, metainfo `<release>`).
+- v0.1.3 — published 2026-11-11: no console windows for helper tools on
+  Windows (`_run`, CREATE_NO_WINDOW), drop-zone first screen, tracing
+  progress card.
+- v0.1.4 — tagged 2026-12-18 (commit d8ac6b7): "Keep square corners sharp"
+  option, code cleanup (public engine helpers, `install_hint`, lazy
+  libpotrace), ~10× faster Line drawing, Windows temp-dir cleanup fix. Tag
+  run 50184420536: all jobs green except macOS Intel, which was still
+  running; the draft release did not exist yet. Still to do: check assets +
+  `SHA256SUMS`, publish with `gh release edit v0.1.4 --draft=false --latest`,
+  watch publish-linux.yml.
+- Branch `zoomable-view` (f3db3a3, local only, not pushed): zoomable
+  previews + view modes, `tools/benchmark.py`, research docs. Not on `main`.
+  Next release with it would be v0.2.0 (bump VERSION, PKGBUILD `pkgver`,
+  spec `Version` + changelog, metainfo `<release>`).
 
 Signed apt + pacman repos (like Open Task Manager/notz): GitHub Pages of this
 repo, https://sabaoongfx.github.io/oit-open-image-tracer/ (`/KEY.gpg`,
