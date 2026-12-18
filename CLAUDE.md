@@ -127,11 +127,12 @@ Release state:
 - v0.1.4 — tagged 2026-12-18 (commit d8ac6b7): "Keep square corners sharp"
   option, code cleanup (public engine helpers, `install_hint`, lazy
   libpotrace), ~10× faster Line drawing, Windows temp-dir cleanup fix. Tag
-  run 50184420536: all jobs green except macOS Intel, which was still
-  running; the draft release did not exist yet. Still to do: check assets +
-  `SHA256SUMS`, publish with `gh release edit v0.1.4 --draft=false --latest`,
-  watch publish-linux.yml.
-- Branch `zoomable-view` (f3db3a3, local only, not pushed): zoomable
+  run 50184420536: macOS Intel hung >3.5 h in Homebrew "Dependencies", so
+  the run was cancelled (user: skip it). Release created by hand from the
+  run's artifacts and published 2026-12-18: all formats except the Intel
+  dmg (so `.../latest/download/Open-Image-Tracer-x64.dmg` 404s — "latest"
+  is v0.1.4). publish-linux run 50217684274 green (apt + pacman repos).
+- Branch `zoomable-view` (f3db3a3, pushed to origin 2026-12-18): zoomable
   previews + view modes, `tools/benchmark.py`, research docs. Not on `main`.
   Next release with it would be v0.2.0 (bump VERSION, PKGBUILD `pkgver`,
   spec `Version` + changelog, metainfo `<release>`).
