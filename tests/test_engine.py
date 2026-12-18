@@ -288,3 +288,61 @@ class Gui(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(_display_available(), "no display for GTK")
+class ZoomView(unittest.TestCase):
+    """Shared zoom/position of the previews (image_tracer.View)."""
+
+    def view(self, image=(400, 200), pane=(232, 232)):
+        import image_tracer
+        v = image_tracer.View()
+        v.size = pane
+        v.reset(image)
+        return v
+
+    def to_screen(self, v, x, y):
+        s, ox, oy = v.transform()
+        return ox + x * s, oy + y * s
+
+    def test_fit_centres_image(self):
+        v = self.view()
+        self.assertEqual(v.label(), "Fit")
+        self.assertAlmostEqual(v.current_scale(), 0.5)  # (232 - 2*16) / 400
+        self.assertEqual(self.to_screen(v, 200, 100), (116, 116))
+
+    def test_zoom_keeps_point_under_pointer(self):
+        v = self.view()
+        px, py = 150.0, 120.0
+        s, ox, oy = v.transform()
+        ix, iy = (px - ox) / s, (py - oy) / s
+        v.zoom_to(4.0, px, py)
+        self.assertEqual(v.label(), "400%")
+        sx, sy = self.to_screen(v, ix, iy)
+        self.assertAlmostEqual(sx, px)
+        self.assertAlmostEqual(sy, py)
+
+    def test_pan_stops_at_image_edge(self):
+        v = self.view()
+        v.zoom_to(2.0)
+        v.pan(10_000, 10_000)  # far to the top left
+        sx, sy = self.to_screen(v, 0, 0)
+        self.assertAlmostEqual(sx, v.PAD)  # left edge at the padding
+        self.assertAlmostEqual(sy, v.PAD)
+        v.pan(-10_000, -10_000)
+        sx, sy = self.to_screen(v, 400, 200)
+        self.assertAlmostEqual(sx, 232 - v.PAD)
+
+    def test_steps_and_limits(self):
+        v = self.view()
+        v.step(+1)
+        self.assertEqual(v.label(), "100%")
+        v.step(-1)
+        self.assertEqual(v.label(), "Fit")  # fit is one of the steps
+        v.zoom_to(1000)
+        self.assertEqual(v.label(), "6400%")
+        v.zoom_to(0.001)
+        self.assertEqual(v.label(), "Fit")  # never smaller than fit (or 100%)
+        small = self.view(image=(20, 10))  # tiny icon: fit is 10x
+        small.zoom_to(0.01)
+        self.assertEqual(small.label(), "100%")

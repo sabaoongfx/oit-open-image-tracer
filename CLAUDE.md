@@ -30,13 +30,16 @@ it would need a new key).
 python3 image_tracer.py [image]                  # run from source
 python3 image_tracer.py --self-test OUTDIR       # open window, trace sample with OCR, save
                                                  #   report + SVG + window picture (exit 1 = fail)
-python3 -m unittest discover -s tests -v         # 24 tests (OCR/GUI skip if unavailable)
+python3 -m unittest discover -s tests -v         # 28 tests (OCR/GUI skip if unavailable)
 UPDATE_GOLDEN=1 python3 -m unittest discover -s tests   # only after an intended output change
 python3 tools/make_thumbs.py                     # mode/preset thumbnails, after editing presets.py
                                                  #   (--samples also redraws assets/samples = golden inputs)
 python3 tools/make_app_icon.py                   # icon set from assets/icon-source.* (now .jpg)
 python3 tools/install_desktop.py [--uninstall]   # native user launcher + icon (not installed now)
 python3 tools/gradient_trace.py in.png out.svg   # gradient vectorizer for logos/icons
+python3 tools/benchmark.py CORPUS.json OUT       # diff/time/memory/size CSV + contact sheets
+                                                 #   (corpus = user's private images in
+                                                 #   ~/.cache/oit-research, never commit)
 flatpak run org.flatpak.Builder --user --install --force-clean \
     ~/.cache/oit-flatpak/build packaging/flatpak/io.github.sabaoongfx.OpenImageTracer.yml
 gh workflow run release.yml --ref main           # CI: build + self-test all formats (ask first!)
@@ -194,8 +197,21 @@ submission would also need the ID to match the repo
   (`TraceWorker.cancel()`). Bar and spinner are drawn with cairo so they look
   the same on every OS. First trace shows the card at once; retraces only
   after `CARD_DELAY_MS` (no flicker while dragging sliders).
+- Zoomable previews (roadmap v0.2 item 1): one shared `View` (zoom +
+  position) for both panes; Ctrl+scroll / pinch zoom at the pointer, drag or
+  scroll pans, double-click toggles fit/zoom, keys + − 0 1 and arrows on a
+  focused pane, Ctrl+plus/minus/0/1 anywhere. Status row: − / zoom menu / +
+  and the vector view mode (Fill, Outlines, Outlines over image; remembered
+  as `view_mode`). Source pixels drawn unsmoothed from 2× on. The vector is
+  rendered once per zoom into `_VectorCache` (visible area + margin); panning
+  only moves it.
 - App icon: the pen-and-pixels design (`assets/icon-source.jpg`, white
   background made transparent by `make_app_icon.py`).
+
+## Research and roadmap
+
+`docs/research/findings-round1.md` (benchmark, other tracers, usability),
+`docs/roadmap-v0.2.md` (order approved by the user on 2026-12-18).
 
 ## Gradient vectorizer (tools/gradient_trace.py)
 
